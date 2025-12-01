@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+    <title>Gravity Particle System</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Helvetica Neue', sans-serif; touch-action: none; }
+        canvas { display: block; }
+        
+        /* 启动遮罩层 */
+        #overlay {
+            position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+            background: rgba(0,0,0,0.9); z-index: 10;
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            color: white; text-align: center; transition: opacity 0.5s;
+        }
+        #start-btn {
+            padding: 15px 40px; border: 1px solid #00ffff; background: rgba(0, 255, 255, 0.1);
+            color: #00ffff; font-size: 18px; border-radius: 30px; cursor: pointer;
+            margin-top: 20px; transition: all 0.3s;
+        }
+        #start-btn:active { background: #00ffff; color: #000; }
+        
+        .instruction {
+            position: absolute; bottom: 20px; left: 0; width: 100%;
+            color: rgba(255,255,255,0.4); text-align: center; pointer-events: none;
+            font-size: 12px;
+        }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+                "lil-gui": "https://cdn.jsdelivr.net/npm/lil-gui@0.19.1/dist/lil-gui.esm.min.js"
+            }
+        }
+    </script>
+</head>
+<body>
+
+    <div id="overlay">
+        <h2>星尘粒子引力场</h2>
+        <p style="font-size: 14px; opacity: 0.7; max-width: 80%;">
+            倾斜手机控制流动 · 用力摇晃打散粒子<br>触摸屏幕绘制形状
+        </p>
+        <button id="start-btn">开启沉浸体验</button>
+    </div>
+
+    <div class="instruction">双指触摸可旋转视角</div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import GUI from 'lil-gui';
+
+        // --- 配置 ---
+        const CONFIG = {
+            count: 8000,           // 粒子数量 (移动端适量)
+            size: 0.2,             // 粒子大小
+            color: '#00ccff',      // 初始颜色
+            shape: 'Nebula',       // 默认形状
+            gravityStrength: 1.5,  // 重力影响系数
+            shakeThreshold: 15,    // 摇晃触发阈值
+            returnSpeed: 0.05,     // 粒子回归形状的速度
+            dispersion: 0.5        // 基础扩散度
+        };
+
+        // --- 全局变量 ---
+        let scene, camera, renderer, controls;
+        let particles, geometry, material;
+        let positions, targets;
+        let bgStars;
+
+        // 传感器数据
+        let gravityVector = new THREE.Vector3(0, 0, 0);
+        let shakeForce = 0;
+        
+        // 绘图状态
+        let isDrawing = false;
+        let customPath = [];
+        const raycaster = new THREE.Raycaster();
+        const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), 0);
+        const touchPos = new THREE.Vector2();
+
+        // --- 初始化入口 ---
+        function init() {
+            // 场景与相机
+            scene = new THREE.Scene();
+            scene.fog = new THREE.FogExp2(0x050505, 0.03);
+
+            camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 100);
+            camera.position.z = 15;
+
+            // 渲染器
+            renderer = new THREE.WebGLRenderer({ antialias: true });
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+            document.body.appendChild(renderer.domElement);
+
+            // 控制器 (用于观察，但主要交互是重力)
+            controls = new OrbitControls(camera, renderer.domElement);
+            controls.enableDamping = true;
+            controls.enableZoom = false; // 禁用缩放以免干扰
+            
+            // 创建对象
+            createBackground();
+            createParticles();
+            setShape('Nebula');
+
+            // 事件监听
+            window.addEventListener('resize', onResize);
+            setupInteraction(); // 触摸绘图
+            setupGUI();         // UI面板
+            
+            // 动画循环
+            animate();
+        }
+
+        // --- 核心粒子系统 ---
+        function createParticles() {
+            geometry = new THREE.BufferGeometry();
+            positions = new Float32Array(CONFIG.count * 3);
+            targets = new Float32Array(CONFIG.count * 3); // 目标位置
+
+            const texture = getSprite();
+
+            for(let i=0; i<CONFIG.count * 3; i++) {
+                positions[i] = (Math.random() - 0.5) * 20;
+                targets[i] = positions[i];
+            }
+
+            geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+            material = new THREE.PointsMaterial({
+                size: CONFIG.size,
+                color: new THREE.Color(CONFIG.color),
+                map: texture,
+                blending: THREE.AdditiveBlending,
+                depthWrite: false,
+                transparent: true,
+                opacity: 0.8
+            });
+
+            particles = new THREE.Points(geometry, material);
+            scene.add(particles);
+        }
+
+        // 动态生成发光纹理
+        function getSprite() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 32; canvas.height = 32;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(16,16,0, 16,16,16);
+            grad.addColorStop(0, 'rgba(255,255,255,1)');
+            grad.addColorStop(0.4, 'rgba(255,255,255,0.2)');
+            grad.addColorStop(1, 'rgba(0,0,0,0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0,0,32,32);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        // --- 形状逻辑 ---
+        function setShape(type) {
+            CONFIG.shape = type;
+            const count = CONFIG.count;
+            
+            if(type === 'Nebula') {
+                for(let i=0; i<count; i++) {
+                    const r = 6 * Math.cbrt(Math.random());
+                    const theta = Math.random() * 2 * Math.PI;
+                    const phi = Math.acos(2 * Math.random() - 1);
+                    targets[i*3] = r * Math.sin(phi) * Math.cos(theta);
+                    targets[i*3+1] = r * Math.sin(phi) * Math.sin(theta);
+                    targets[i*3+2] = r * Math.cos(phi);
+                }
+            } else if (type === 'Heart') {
+                for(let i=0; i<count; i++) {
+                    const t = Math.random() * Math.PI * 2;
+                    const x = 16 * Math.pow(Math.sin(t), 3);
+                    const y = 13 * Math.cos(t) - 5*Math.cos(2*t) - 2*Math.cos(3*t) - Math.cos(4*t);
+                    const scale = 0.35;
+                    targets[i*3] = x * scale;
+                    targets[i*3+1] = y * scale;
+                    targets[i*3+2] = (Math.random()-0.5) * 2; 
+                }
+            } else if (type === 'Ring') {
+                for(let i=0; i<count; i++) {
+                    const theta = Math.random() * Math.PI * 2;
+                    const r = 5 + (Math.random()-0.5);
+                    targets[i*3] = r * Math.cos(theta);
+                    targets[i*3+1] = r * Math.sin(theta);
+                    targets[i*3+2] = (Math.random()-0.5) * 0.5;
+                }
+            }
+        }
+
+        // 将粒子目标重新分配给用户绘制的路径
+        function updateTargetsToPath() {
+            if(customPath.length < 2) return;
+            for(let i=0; i<CONFIG.count; i++) {
+                const p = customPath[Math.floor(Math.random() * customPath.length)];
+                targets[i*3] = p.x + (Math.random()-0.5)*0.5;
+                targets[i*3+1] = p.y + (Math.random()-0.5)*0.5;
+                targets[i*3+2] = p.z + (Math.random()-0.5)*0.5;
+            }
+        }
+
+        // --- 传感器处理 (重力 & 摇晃) ---
+        function handleSensors() {
+            // iOS 需要权限请求
+            if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+                DeviceOrientationEvent.requestPermission()
+                    .then(response => {
+                        if (response === 'granted') {
+                            bindSensorEvents();
+                            document.getElementById('overlay').style.opacity = 0;
+                            setTimeout(() => document.getElementById('overlay').remove(), 500);
+                        } else {
+                            alert('需要传感器权限才能体验重力交互');
+                        }
+                    })
+                    .catch(console.error);
+            } else {
+                // Android 或 非 iOS 13+
+                bindSensorEvents();
+                document.getElementById('overlay').style.opacity = 0;
+                setTimeout(() => document.getElementById('overlay').remove(), 500);
+            }
+        }
+
+        function bindSensorEvents() {
+            // 1. 重力/倾斜
+            window.addEventListener('deviceorientation', (e) => {
+                // gamma: 左倾/右倾 (-90 to 90) -> x轴
+                // beta: 前倾/后倾 (-180 to 180) -> y轴
+                const x = (e.gamma || 0) / 45; // 归一化大概 -2 到 2
+                const y = (e.beta || 0) / 45;
+                
+                // 平滑插值
+                gravityVector.x += (x - gravityVector.x) * 0.1;
+                gravityVector.y += (y - gravityVector.y) * 0.1;
+            });
+
+            // 2. 摇晃 (加速度)
+            window.addEventListener('devicemotion', (e) => {
+                const acc = e.accelerationIncludingGravity;
+                if(!acc) return;
+                
+                const totalAcc = Math.abs(acc.x) + Math.abs(acc.y) + Math.abs(acc.z);
+                
+                // 如果加速度超过阈值，视为摇晃
+                if (totalAcc > CONFIG.shakeThreshold) {
+                    shakeForce = 5.0; // 瞬间爆发力
+                }
+            });
+        }
+
+        // --- 绘图交互 ---
+        function setupInteraction() {
+            const onStart = () => { 
+                isDrawing = true; 
+                customPath = []; 
+                CONFIG.shape = 'Custom';
+                // 绘图时暂时减弱重力影响
+                CONFIG.gravityStrength = 0.5;
+            };
+            const onEnd = () => { 
+                isDrawing = false; 
+                CONFIG.gravityStrength = 1.5; // 恢复重力
+            };
+            
+            const onMove = (x, y) => {
+                if(!isDrawing) return;
+                // 归一化坐标
+                touchPos.x = (x / window.innerWidth) * 2 - 1;
+                touchPos.y = -(y / window.innerHeight) * 2 + 1;
+                
+                raycaster.setFromCamera(touchPos, camera);
+                const target = new THREE.Vector3();
+                raycaster.ray.intersectPlane(plane, target);
+                customPath.push(target);
+                
+                // 节流更新
+                if(customPath.length % 3 === 0) updateTargetsToPath();
+            };
+
+            // 触摸事件 (Mobile)
+            window.addEventListener('touchstart', onStart, {passive: false});
+            window.addEventListener('touchend', onEnd);
+            window.addEventListener('touchmove', (e) => {
+                e.preventDefault(); // 防止滚动
+                onMove(e.touches[0].clientX, e.touches[0].clientY);
+            }, {passive: false});
+
+            // 鼠标事件 (Desktop Debug)
+            window.addEventListener('mousedown', onStart);
+            window.addEventListener('mouseup', onEnd);
+            window.addEventListener('mousemove', (e) => onMove(e.clientX, e.clientY));
+        }
+
+        // --- 动画与物理逻辑 ---
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // 摇晃力衰减
+            shakeForce *= 0.9;
+            if(shakeForce < 0.01) shakeForce = 0;
+
+            const positionsArr = geometry.attributes.position.array;
+            
+            for(let i=0; i<CONFIG.count; i++) {
+                const ix = i*3, iy = i*3+1, iz = i*3+2;
+                
+                // 目标位置
+                const tx = targets[ix];
+                const ty = targets[iy];
+                const tz = targets[iz];
+
+                // 当前位置
+                let px = positionsArr[ix];
+                let py = positionsArr[iy];
+                let pz = positionsArr[iz];
+
+                // 1. 回归力 (Spring force to target shape)
+                // 摇晃时回归力减弱，产生"散架"效果
+                const speed = shakeForce > 1 ? 0.01 : CONFIG.returnSpeed;
+                
+                px += (tx - px) * speed;
+                py += (ty - py) * speed;
+                pz += (tz - pz) * speed;
+
+                // 2. 重力感应影响 (Gravity Flow)
+                // 粒子会根据手机倾斜方向发生偏移
+                px += gravityVector.x * CONFIG.gravityStrength * 0.2;
+                py -= gravityVector.y * CONFIG.gravityStrength * 0.2; // Y轴通常反向更符合直觉
+
+                // 3. 摇晃爆发 (Explosion)
+                // 随机向外扩散
+                if(shakeForce > 0) {
+                    const angle = Math.random() * Math.PI * 2;
+                    const r = shakeForce * 0.5 * Math.random();
+                    px += Math.cos(angle) * r;
+                    py += Math.sin(angle) * r;
+                    pz += (Math.random()-0.5) * r;
+                }
+
+                // 4. 自然噪声 (Noise)
+                const noise = 0.02 * CONFIG.dispersion;
+                positionsArr[ix] = px + (Math.random()-0.5)*noise;
+                positionsArr[iy] = py + (Math.random()-0.5)*noise;
+                positionsArr[iz] = pz + (Math.random()-0.5)*noise;
+            }
+
+            geometry.attributes.position.needsUpdate = true;
+            
+            // 背景微动
+            if(bgStars) bgStars.rotation.y += 0.0003;
+            
+            controls.update();
+            renderer.render(scene, camera);
+        }
+
+        // --- 背景生成 ---
+        function createBackground() {
+            const bgGeo = new THREE.BufferGeometry();
+            const bgPos = [];
+            for(let i=0; i<1500; i++) {
+                bgPos.push((Math.random()-0.5)*100);
+                bgPos.push((Math.random()-0.5)*100);
+                bgPos.push((Math.random()-0.5)*60 - 20); // 主要在远处
+            }
+            bgGeo.setAttribute('position', new THREE.Float32BufferAttribute(bgPos, 3));
+            bgStars = new THREE.Points(bgGeo, new THREE.PointsMaterial({
+                color: 0x888888, size: 0.1, transparent: true, opacity: 0.5
+            }));
+            scene.add(bgStars);
+        }
+
+        // --- UI 设置 ---
+        function setupGUI() {
+            const gui = new GUI({ title: '参数控制' });
+            gui.close(); // 默认收起以免遮挡手机屏幕
+
+            const visualFolder = gui.addFolder('视觉效果');
+            visualFolder.add(CONFIG, 'shape', ['Nebula', 'Heart', 'Ring', 'Custom']).name('模型形状')
+                .onChange(setShape).listen(); // listen 用于当用户绘图时自动更新UI显示
+            visualFolder.addColor(CONFIG, 'color').name('粒子颜色')
+                .onChange(val => material.color.set(val));
+            visualFolder.add(CONFIG, 'size', 0.05, 0.5).name('粒子大小')
+                .onChange(val => material.size = val);
+            
+            const physicsFolder = gui.addFolder('物理交互');
+            physicsFolder.add(CONFIG, 'gravityStrength', 0, 5).name('重力灵敏度');
+            physicsFolder.add(CONFIG, 'dispersion', 0, 2).name('活跃度(扩散)');
+            
+            // 绑定开始按钮
+            document.getElementById('start-btn').addEventListener('click', handleSensors);
+        }
+
+        function onResize() {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        }
+
+        init();
+    </script>
+</body>
+</html>
